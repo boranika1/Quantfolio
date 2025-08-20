@@ -1,0 +1,791 @@
+# app.py — Multi-Asset Analysis & Portfolio Mirror (Streamlit MVP)
+# This tool is for educational purposes only; not investment advice.
+
+import io
+import math
+from datetime import datetime, timedelta
+
+import numpy as np
+import numpy_financial as npf
+import pandas as pd
+import pandas_ta as ta
+import plotly.graph_objects as go
+import streamlit as st
+from dateutil import parser
+
+st.set_page_config(page_title="Multi-Asset Analysis & Portfolio Mirror", layout="wide")
+
+# -------------------------
+# Data Helpers
+# -------------------------
+
+@st.cache_data(show_spinner=False)
+def load_prices(symbol: str, start: datetime, end: datetime) -> pd.DataFrame:
+    """Download OHLCV with yfinance. Returns empty df on failure."""
+    import yfinance as yf
+    try:
+        df = yf.download(
+            symbol,
+            start=start.date(),
+            end=(end + timedelta(days=1)).date(),
+            auto_adjust=False,
+            progress=False,
+        )
+    except Exception as e:
+        st.error(f"Price download failed for {symbol}: {e}")
+        return pd.DataFrame()
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df = df.rename(
+        columns={
+            "Open": "open",
+            "High": "high",
+            "Low": "low",
+            "Close": "close",
+            "Adj Close": "adj_close",
+            "Volume": "volume",
+        }
+    )
+    df.index = pd.to_datetime(df.index)
+    return df# app.py — Multi-Asset Analysis & Portfolio Mirror (Streamlit MVP)
+# This tool is for educational purposes only; not investment advice.
+
+import io
+import math
+from datetime import datetime, timedelta
+
+import numpy as np
+import numpy_financial as npf
+import pandas as pd
+import pandas_ta as ta
+import plotly.graph_objects as go
+import streamlit as st
+from dateutil import parser
+
+st.set_page_config(page_title="Multi-Asset Analysis & Portfolio Mirror", layout="wide")
+
+# -------------------------
+# Data Helpers
+# -------------------------
+
+@st.cache_data(show_spinner=False)
+def load_prices(symbol: str, start: datetime, end: datetime) -> pd.DataFrame:
+    """Download OHLCV with yfinance. Returns empty df on failure."""
+    import yfinance as yf
+    try:
+        df = yf.download(
+            symbol,
+            start=start.date(),
+            end=(end + timedelta(days=1)).date(),
+            auto_adjust=False,
+            progress=False,
+        )
+    except Exception as e:
+        st.error(f"Price download failed for {symbol}: {e}")
+        return pd.DataFrame()
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df = df.rename(
+        columns={
+            "Open": "open",
+            "High": "high",
+            "Low": "low",
+            "Close": "close",
+            "Adj Close": "adj_close",
+            "Volume": "volume",
+        }
+    )
+    df.index = pd.to_datetime(df.index)
+    return dfdef compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    close = df["close"]
+
+    # SMAs & EMAs
+    for n in [8, 20, 50, 200]:
+        df[f"sma{n}"] = ta.sma(close, length=n)
+        df[f"ema{n}"] = ta.ema(close, length=n)
+
+    # Bollinger (20,2)
+    bb = ta.bbands(close, length=20, std=2, mamode="sma")
+    if bb is not None and not bb.empty:
+        df[["bb_low", "bb_mid", "bb_high", "bb_bandwidth", "bb_percent"]] = bb[
+            [f"BBL_20_2.0", f"BBM_20_2.0", f"BBU_20_2.0", f"BBW_20_2.0", f"BBP_20_2.0"]
+        ]
+
+    # MACD (12,26,9)
+    macd = ta.macd(close)
+    if macd is not None and not macd.empty:
+        df[["macd", "macd_signal", "macd_hist"]] = macd[
+            ["MACD_12_26_9", "MACDs_12_26_9", "MACDh_12_26_9"]
+        ]
+
+    # RSI (14)
+    df["rsi14"] = ta.rsi(close, length=14)
+
+    # ADX (14)
+    adx = ta.adx(df["high"], df["low"], close, length=14)
+    if adx is not None and not adx.empty:
+        df[["adx", "di_plus", "di_minus"]] = adx[["ADX_14", "DMP_14", "DMN_14"]]
+
+    # ATR (14)
+    df["atr14"] = ta.atr(df["high"], df["low"], close, length=14)
+
+    return df
+
+
+def signal_engine(row_prev: pd.Series, row: pd.Series) -> dict:
+    """
+    Simple, explainable rules -> score in roughly [-1, 1]
+    """
+    score = 0.0
+    details = []
+
+    # 50/200 trend
+    if not math.isnan(row.get("sma50", np.nan)) and not math.isnan(row.get("sma200", np.nan)):
+        if row["sma50"] > row["sma200"]:
+            score += 0.8
+            details.append("SMA50 > SMA200 (bullish trend)")
+        elif row["sma50"] < row["sma200"]:
+            score -= 0.8
+            details.append("SMA50 < SMA200 (bearish trend)")
+
+    # Price vs 50D
+    if not math.isnan(row.get("sma50", np.nan)):
+        if row["close"] > row["sma50"]:
+            score += 0.4
+            details.append("Close > 50D SMA")
+        else:
+            score -= 0.4
+            details.append("Close < 50D SMA")
+
+    # MACD cross / momentum
+    if row_prev is not None and not any(
+        math.isnan(x)
+        for x in [
+            row.get("macd", np.nan),
+            row.get("macd_signal", np.nan),
+            row_prev.get("macd", np.nan),
+            row_prev.get("macd_signal", np.nan),
+        ]
+    ):
+        crossed_up = row_prev["macd"] <= row_prev["macd_signal"] and row["macd"] > row["macd_signal"]
+        crossed_down = row_prev["macd"] >= row_prev["macd_signal"] and row["macd"] < row["macd_signal"]
+        if crossed_up:
+            score += 0.5
+            details.append("MACD bullish crossover")
+        elif crossed_down:
+            score -= 0.5
+            details.append("MACD bearish crossover")
+        else:
+            if row.get("macd_hist", 0) > 0:
+                score += 0.2
+                details.append("MACD hist > 0")
+            elif row.get("macd_hist", 0) < 0:
+                score -= 0.2
+                details.append("MACD hist < 0")
+
+    # RSI zones
+    rsi = row.get("rsi14", np.nan)
+    if not math.isnan(rsi):
+        if rsi > 70:
+            score -= 0.3
+            details.append("RSI > 70 (overbought)")
+        elif rsi < 30:
+            score += 0.3
+            details.append("RSI < 30 (oversold)")
+        elif 45 <= rsi <= 55:
+            details.append("RSI neutral")
+
+    # Trend strength boost
+    adx = row.get("adx", np.nan)
+    if not math.isnan(adx) and adx >= 20:
+        details.append("ADX >= 20 (trend present)")
+        score *= 1.15
+
+    # Bollinger positioning
+    if not any(math.isnan(x) for x in [row.get("bb_low", np.nan), row.get("bb_high", np.nan)]):
+        if row["close"] <= row["bb_low"]:
+            score += 0.2
+            details.append("Close near lower band (mean-revert up)")
+        elif row["close"] >= row["bb_high"]:
+            score -= 0.2
+            details.append("Close near upper band (mean-revert down)")
+
+    score = max(-1.0, min(1.0, score))
+
+    if score >= 0.35:
+        label = "Rally likely"
+        confidence = int(60 + (score - 0.35) * 100)
+    elif score <= -0.35:
+        label = "Correction likely"
+        confidence = int(60 + (-score - 0.35) * 100)
+    else:
+        label = "Neutral"
+        confidence = int(40 + (0.35 - abs(score)) * 50)
+
+    return {
+        "score": float(score),
+        "label": label,
+        "confidence": int(max(0, min(99, confidence))),
+        "details": details,
+    }# -------------------------
+# Portfolio: CSV parsing & basis/series
+# -------------------------
+
+SAMPLE_CSV = (
+    "date,type,symbol,qty,price,fees,dividend\n"
+    "2024-01-15,BUY,SPY,10,475,1.0,0\n"
+    "2024-02-15,BUY,SPY,5,480,1.0,0\n"
+    "2024-03-15,DIV,SPY,0,0,0,15.30\n"
+    "2024-04-01,BUY,SPY,5,510,1.0,0\n"
+    "2024-06-10,SELL,SPY,4,540,1.0,0\n"
+)
+
+@st.cache_data(show_spinner=False)
+def parse_transactions(csv_bytes: bytes) -> pd.DataFrame:
+    df = pd.read_csv(io.BytesIO(csv_bytes))
+    # required cols
+    df.columns = [c.lower().strip() for c in df.columns]
+    required = {"date", "type", "symbol", "qty"}
+    if not required.issubset(set(df.columns)):
+        raise ValueError("CSV must include columns: date,type,symbol,qty; optional: price,fees,dividend")
+    df["date"] = pd.to_datetime(df["date"])
+    for c in ["qty", "price", "fees", "dividend"]:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
+        else:
+            df[c] = 0.0
+    df["type"] = df["type"].str.upper()
+    df = df.sort_values(["symbol", "date"]).reset_index(drop=True)
+    return df
+
+
+def build_symbol_series(tx: pd.DataFrame, prices: pd.DataFrame, divs_lower_basis: bool = False) -> pd.DataFrame:
+    """
+    Average-cost basis engine per symbol; returns daily series with:
+    shares, basis, cash_divs, break_even_basis, break_even_income, value, unrealized_pl.
+    CSV types: BUY/SELL/DIV (cash dividend)/REINV (reinvest dividend).
+    For SELL, avg cost is used to remove basis proportionally.
+    For REINV, if price missing, uses close.
+    """
+    df = prices.copy()
+    df["shares"] = 0.0
+    df["basis"] = 0.0
+    df["cash_divs"] = 0.0
+
+    events = []
+    shares = 0.0
+    basis = 0.0
+    cash_divs = 0.0
+
+    tx = tx.copy()
+    tx["date"] = pd.to_datetime(tx["date"])
+
+    tx_by_date = {d: g for d, g in tx.groupby(tx["date"].dt.normalize())}
+
+    for dt in df.index:
+        if dt.normalize() in tx_by_date:
+            day_tx = tx_by_date[dt.normalize()].sort_values("date")
+            for _, r in day_tx.iterrows():
+                t = r["type"]
+                qty = float(r.get("qty", 0.0))
+                price = float(r.get("price", 0.0)) or float(df.loc[dt, "close"])
+                fees = float(r.get("fees", 0.0))
+                dvd = float(r.get("dividend", 0.0))
+
+                if t == "BUY":
+                    cost = qty * price + fees
+                    shares += qty
+                    basis += cost
+                    events.append((dt, f"BUY {qty} @ {price:.2f}", shares, basis))
+
+                elif t == "SELL":
+                    if shares <= 0:
+                        continue
+                    qty = min(qty, shares)
+                    avg_cost = basis / shares if shares > 0 else 0.0
+                    basis_reduction = avg_cost * qty
+                    proceeds = qty * price - fees
+                    shares -= qty
+                    basis -= basis_reduction
+                    events.append((dt, f"SELL {qty} @ {price:.2f} (proceeds {proceeds:.2f})", shares, basis))
+
+                elif t == "DIV":
+                    cash_divs += dvd
+                    events.append((dt, f"DIV ${dvd:.2f}", shares, basis))
+
+                elif t == "REINV":
+                    if dvd <= 0:
+                        dvd = qty * price if qty and price else 0.0
+                    reinv_qty = (dvd - fees) / price if price > 0 else 0.0
+                    shares += reinv_qty
+                    basis += dvd  # reinvest increases basis
+                    events.append((dt, f"REINV ${dvd:.2f} -> +{reinv_qty:.4f} sh", shares, basis))
+                else:
+                    events.append((dt, f"IGNORED {t}", shares, basis))
+
+        df.at[dt, "shares"] = shares
+        df.at[dt, "basis"] = basis
+        df.at[dt, "cash_divs"] = cash_divs
+
+    df["value"] = df["shares"] * df["close"]
+    df["unrealized_pl"] = df["value"] - df["basis"]
+    df["break_even_basis"] = np.where(df["shares"] > 0, df["basis"] / df["shares"], np.nan)
+    if divs_lower_basis:
+        df["break_even_income"] = np.where(
+            df["shares"] > 0, (df["basis"] - df["cash_divs"]) / df["shares"], np.nan
+        )
+    else:
+        df["break_even_income"] = np.nan
+
+    return df, events
+
+
+def xirr(cashflows):
+    """
+    cashflows: list of (date, amount). + = inflow to you (sell/div), - = outflow (buy).
+    Returns annualized IRR. Newton with bisection fallback.
+    """
+    if not cashflows:
+        return np.nan
+
+    dates = [pd.to_datetime(d) for d, _ in cashflows]
+    amounts = [a for _, a in cashflows]
+    t0 = dates[0]
+    years = np.array([(d - t0).days / 365.2425 for d in dates], dtype=float)
+
+    def npv(rate):
+        return np.sum([a / ((1 + rate) ** y) for a, y in zip(amounts, years)])
+
+    def d_npv(rate):
+        return np.sum([-y * a / ((1 + rate) ** (y + 1)) for a, y in zip(amounts, years)])
+
+    # Newton
+    r = 0.1
+    for _ in range(50):
+        f = npv(r)
+        df_ = d_npv(r)
+        if abs(df_) < 1e-9:
+            break
+        r_new = r - f / df_
+        if -0.9999 < r_new < 10:
+            if abs(r_new - r) < 1e-8:
+                return r_new
+            r = r_new
+        else:
+            break
+
+    # Bisection
+    lo, hi = -0.99, 10.0
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        f_mid = npv(mid)
+        f_lo = npv(lo)
+        if f_mid == 0 or (hi - lo) < 1e-8:
+            return mid
+        if np.sign(f_mid) == np.sign(f_lo):
+            lo = mid
+        else:
+            hi = mid
+
+    return np.nan# -------------------------
+# Alerts & Income utilities
+# -------------------------
+
+def estimate_next_dividend_date(div_series: pd.Series) -> pd.Timestamp | None:
+    """
+    Given a yfinance dividends Series (index=ex-date, values=amount),
+    estimate the next ex-div date by averaging the recent intervals.
+    Very rough; for monthly payers it's usually ~30 days.
+    """
+    if div_series is None or div_series.empty:
+        return None
+    ds = div_series.sort_index()
+    if len(ds.index) < 2:
+        # simple guess: add 30 days for monthly-style funds
+        return ds.index[-1] + pd.Timedelta(days=30)
+    gaps = np.diff(ds.index.values.astype("datetime64[D]")).astype(int)
+    avg_gap = int(np.clip(np.mean(gaps[-6:]), 20, 120))  # clamp to a sane window
+    return ds.index[-1] + pd.Timedelta(days=avg_gap)
+
+
+def fetch_dividends(symbol: str, start: datetime, end: datetime) -> pd.Series:
+    """
+    Returns a Series of dividends (amount per share) indexed by ex-div date.
+    yfinance uses .dividends which are split-adjusted.
+    """
+    import yfinance as yf
+    try:
+        t = yf.Ticker(symbol)
+        divs = t.dividends
+        if divs is None or divs.empty:
+            return pd.Series(dtype=float)
+        divs = divs[(divs.index >= pd.Timestamp(start)) & (divs.index <= pd.Timestamp(end))]
+        return divs
+    except Exception:
+        return pd.Series(dtype=float)
+
+
+def check_alerts_for_symbol(px: pd.DataFrame, rules: dict) -> list[str]:
+    """
+    Evaluate simple alert rules on latest bar.
+    rules keys (all optional):
+      - price_above (float)
+      - price_below (float)
+      - rsi_over (float)
+      - rsi_under (float)
+      - cross_sma50_over_200 (bool)
+      - cross_sma50_under_200 (bool)
+      - cross_break_even (float)  # requires providing a break-even value
+    Returns list of strings describing alerts that fired.
+    """
+    notes = []
+    if px.empty:
+        return notes
+
+    row = px.iloc[-1]
+    prev = px.iloc[-2] if len(px) >= 2 else None
+
+    price = float(row["close"])
+    rsi = float(row["rsi14"]) if "rsi14" in px.columns else np.nan
+    sma50 = float(row["sma50"]) if "sma50" in px.columns else np.nan
+    sma200 = float(row["sma200"]) if "sma200" in px.columns else np.nan
+    prev_sma50 = float(prev["sma50"]) if prev is not None and "sma50" in px.columns else np.nan
+    prev_sma200 = float(prev["sma200"]) if prev is not None and "sma200" in px.columns else np.nan
+
+    # Price thresholds
+    if "price_above" in rules and rules["price_above"] is not None:
+        if price >= float(rules["price_above"]):
+            notes.append(f"Price ≥ {rules['price_above']:.2f}")
+    if "price_below" in rules and rules["price_below"] is not None:
+        if price <= float(rules["price_below"]):
+            notes.append(f"Price ≤ {rules['price_below']:.2f}")
+
+    # RSI thresholds
+    if "rsi_over" in rules and not math.isnan(rsi):
+        if rsi >= float(rules["rsi_over"]):
+            notes.append(f"RSI ≥ {rules['rsi_over']:.0f} (current {rsi:.1f})")
+    if "rsi_under" in rules and not math.isnan(rsi):
+        if rsi <= float(rules["rsi_under"]):
+            notes.append(f"RSI ≤ {rules['rsi_under']:.0f} (current {rsi:.1f})")
+
+    # Golden/Death cross
+    if rules.get("cross_sma50_over_200") and not (math.isnan(sma50) or math.isnan(sma200) or math.isnan(prev_sma50) or math.isnan(prev_sma200)):
+        if prev_sma50 <= prev_sma200 and sma50 > sma200:
+            notes.append("Golden cross: SMA50 crossed ABOVE SMA200")
+
+    if rules.get("cross_sma50_under_200") and not (math.isnan(sma50) or math.isnan(sma200) or math.isnan(prev_sma50) or math.isnan(prev_sma200)):
+        if prev_sma50 >= prev_sma200 and sma50 < sma200:
+            notes.append("Death cross: SMA50 crossed BELOW SMA200")
+
+    # Break-even cross (user-provided)
+    if "cross_break_even" in rules and rules["cross_break_even"] is not None:
+        be = float(rules["cross_break_even"])
+        # we only have latest price here; cross detection is approximate:
+        if price >= be:
+            notes.append(f"Price ≥ your break-even ({be:.2f})")
+
+    return notes# -------------------------
+# UI
+# -------------------------
+
+st.title("Multi-Asset Analysis & Portfolio Mirror – MVP")
+st.caption("Educational tool. Not investment advice.")
+
+tabs = st.tabs(["Market Analysis", "Portfolio Mirror"])
+
+# ---- Tab 1: Market Analysis
+with tabs[0]:
+    col1, col2, col3 = st.columns([2, 1, 1])
+    with col1:
+        symbol = st.text_input(
+            "Symbol (e.g., AAPL, SPY, GLD, EURUSD=X)",
+            value="AAPL"
+        ).strip().upper()
+    with col2:
+        years_back = st.number_input("Years back", min_value=1, max_value=20, value=2, step=1)
+    with col3:
+        go_btn = st.button("Load & Analyze", use_container_width=True)
+
+    if go_btn and symbol:
+        end = datetime.utcnow()
+        start = end - timedelta(days=365 * years_back)
+        px = load_prices(symbol, start, end)
+        if px.empty:
+            st.warning("No data returned. Try another symbol or shorter window.")
+        else:
+            px = compute_indicators(px)
+
+            # Latest signal
+            last_idx = px.index[-1]
+            prev_idx = px.index[-2] if len(px) >= 2 else None
+            sig = signal_engine(px.loc[prev_idx] if prev_idx is not None else None, px.loc[last_idx])
+
+            cA, cB = st.columns([1, 2])
+            with cA:
+                st.subheader("Signal")
+                st.metric(label="Status", value=sig["label"], delta=f"Confidence {sig['confidence']}%")
+                with st.expander("Why? (rules that fired)"):
+                    for d in sig["details"]:
+                        st.write("•", d)
+
+            # Chart
+            fig = go.Figure()
+            fig.add_trace(
+                go.Candlestick(
+                    x=px.index,
+                    open=px["open"], high=px["high"], low=px["low"], close=px["close"],
+                    name="Price",
+                )
+            )
+            for n in [8, 20, 50, 200]:
+                colname = f"sma{n}"
+                if colname in px:
+                    fig.add_trace(
+                        go.Scatter(x=px.index, y=px[colname], mode="lines", name=f"SMA{n}", line=dict(width=1))
+                    )
+            # Bollinger bands
+            if "bb_low" in px and "bb_high" in px:
+                fig.add_trace(go.Scatter(x=px.index, y=px["bb_low"], name="BB Low", mode="lines", line=dict(width=1)))
+                fig.add_trace(go.Scatter(x=px.index, y=px["bb_high"], name="BB High", mode="lines", line=dict(width=1)))
+
+            fig.update_layout(height=600, xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=30, b=10))
+            st.plotly_chart(fig, use_container_width=True)
+
+            with st.expander("Indicator snapshot (latest)"):
+                cols = [
+                    "close","sma8","sma20","sma50","sma200",
+                    "ema8","ema20","ema50","ema200",
+                    "rsi14","macd","macd_signal","macd_hist","adx","atr14",
+                    "bb_low","bb_mid","bb_high",
+                ]
+                snap = px.loc[[last_idx], [c for c in cols if c in px.columns]].T
+                snap.columns = [last_idx.date()]
+                st.dataframe(snap)
+
+# ---- Tab 2: Portfolio Mirror
+with tabs[1]:
+    st.subheader("Upload Transactions CSV")
+    st.caption("Columns: date,type,symbol,qty,price,fees,dividend. Types: BUY, SELL, DIV (cash), REINV (reinvest).")
+
+    colx, coly = st.columns([2, 1])
+    with colx:
+        uploaded = st.file_uploader("Choose CSV file", type=["csv"])
+    with coly:
+        st.download_button(
+            "Download sample CSV",
+            data=SAMPLE_CSV,
+            file_name="sample_transactions.csv",
+            mime="text/csv",
+        )
+
+    if uploaded:
+        try:
+            tx = parse_transactions(uploaded.read())
+        except Exception as e:
+            st.error(f"Could not parse CSV: {e}")
+            tx = pd.DataFrame()
+
+        if not tx.empty:
+            st.success(f"Loaded {len(tx)} transactions across {tx['symbol'].nunique()} symbols")
+            st.dataframe(tx.head(50), use_container_width=True)
+
+            symbols = sorted(tx["symbol"].unique().tolist())
+            sym = st.selectbox("Select symbol to analyze", options=symbols)
+
+            div_reduce = st.checkbox(
+                "Use income-adjusted break-even (dividends lower effective basis)",
+                value=False,
+            )
+
+            tx_sym = tx[tx["symbol"] == sym]
+            start = tx_sym["date"].min() - pd.Timedelta(days=7)
+            end = datetime.utcnow()
+
+            px = load_prices(sym, start, end)
+            if px.empty:
+                st.warning("No market data for this symbol.")
+            else:
+                px = compute_indicators(px)
+                series, events = build_symbol_series(tx_sym, px, divs_lower_basis=div_reduce)
+
+                # Chart with break-even lines
+                fig2 = go.Figure()
+                fig2.add_trace(
+                    go.Candlestick(
+                        x=series.index,
+                        open=series["open"], high=series["high"], low=series["low"], close=series["close"],
+                        name=f"{sym} Price",
+                    )
+                )
+                fig2.add_trace(
+                    go.Scatter(
+                        x=series.index, y=series["break_even_basis"],
+                        mode="lines", name="Basis Break-Even", line=dict(width=2)
+                    )
+                )
+                if div_reduce:
+                    fig2.add_trace(
+                        go.Scatter(
+                            x=series.index, y=series["break_even_income"],
+                            mode="lines", name="Income-Adjusted Break-Even",
+                            line=dict(width=2, dash="dot")
+                        )
+                    )
+
+                # Buy/Sell markers
+                if events:
+                    buys_x, buys_y, sells_x, sells_y = [], [], [], []
+                    for dt, note, sh, bs in events:
+                        if note.startswith("BUY") or note.startswith("REINV"):
+                            buys_x.append(dt); buys_y.append(series.loc[dt, "close"])
+                        if note.startswith("SELL"):
+                            sells_x.append(dt); sells_y.append(series.loc[dt, "close"])
+                    if buys_x:
+                        fig2.add_trace(
+                            go.Scatter(x=buys_x, y=buys_y, mode="markers", name="Buys",
+                                       marker_symbol="triangle-up", marker_size=10)
+                        )
+                    if sells_x:
+                        fig2.add_trace(
+                            go.Scatter(x=sells_x, y=sells_y, mode="markers", name="Sells",
+                                       marker_symbol="triangle-down", marker_size=10)
+                        )
+
+                fig2.update_layout(height=600, xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=30, b=10))
+                st.plotly_chart(fig2, use_container_width=True)
+
+                # Snapshot metrics
+                last = series.iloc[-1]
+                shares = float(last["shares"])
+                basis = float(last["basis"])
+                value = float(last["value"])
+                cash_divs = float(last["cash_divs"])
+                be_basis = float(last["break_even_basis"]) if shares > 0 else np.nan
+                be_income = float(last["break_even_income"]) if div_reduce and shares > 0 else np.nan
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Shares", f"{shares:,.4f}")
+                m2.metric("Value", f"${value:,.2f}")
+                m3.metric("Basis", f"${basis:,.2f}")
+                m4.metric("Unrealized P/L", f"${(value-basis):,.2f}",
+                          delta=f"{(((value/basis)-1)*100 if basis>0 else 0):.2f}%")
+
+                if shares > 0:
+                    c1, c2 = st.columns(2)
+                    c1.metric("Break-Even (Basis)", f"${be_basis:,.2f}")
+                    if div_reduce:
+                        c2.metric("Break-Even (Income-Adj)", f"${be_income:,.2f}")
+
+                # Money-Weighted Return (XIRR)
+                cashflows = []
+                for _, r in tx_sym.iterrows():
+                    d = r["date"]; t = r["type"]; qty = r.get("qty", 0.0); price = r.get("price", 0.0)
+                    fees = r.get("fees", 0.0); dvd = r.get("dividend", 0.0)
+                    if t == "BUY":
+                        cashflows.append((d, -(qty*price + fees)))
+                    elif t == "SELL":
+                        cashflows.append((d, (qty*price - fees)))
+                    elif t == "DIV":
+                        cashflows.append((d, dvd))
+                    elif t == "REINV":
+                        cashflows.append((d, 0.0))  # reinvested, no external cashflow
+                cashflows.append((series.index[-1], value))
+                def _xirr(cf):
+                    # Small wrapper to guard errors
+                    try:
+                        return xirr(cf)
+                    except Exception:
+                        return np.nan
+                irr = _xirr(cashflows)
+                st.metric("Money-Weighted Return (XIRR, annualized)", f"{irr*100:.2f}%" if not np.isnan(irr) else "N/A")
+
+                with st.expander("Daily series – preview"):
+                    st.dataframe(series.tail(30))
+
+st.markdown("""
+---
+**Disclaimer:** This tool is for educational purposes only and does not constitute financial advice.
+""")# ---- Tab 3: Alerts & Income
+extra_tabs = st.tabs(["Alerts & Income"])
+
+
+with extra_tabs[0]:
+    st.subheader("Alerts (in-app) & Dividend/Interest Calendar")
+
+    # --- Alerts
+    st.markdown("#### Create a quick alert")
+    colA, colB, colC = st.columns([2,1,1])
+    with colA:
+        a_symbol = st.text_input("Symbol for alert (e.g., SPY, AAPL, TLT, GLD)", value="SPY").strip().upper()
+    with colB:
+        lookback_years = st.number_input("Years back", min_value=1, max_value=10, value=2)
+    with colC:
+        run_alert = st.button("Check Alerts", use_container_width=True)
+
+    a_rules = {}
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        a_rules["price_above"] = st.number_input("Alert: Price ≥", min_value=0.0, value=0.0, step=0.01, format="%.2f")
+    with c2:
+        a_rules["price_below"] = st.number_input("Alert: Price ≤", min_value=0.0, value=0.0, step=0.01, format="%.2f")
+    with c3:
+        a_rules["rsi_over"] = st.number_input("Alert: RSI ≥", min_value=0.0, max_value=100.0, value=0.0, step=1.0)
+    with c4:
+        a_rules["rsi_under"] = st.number_input("Alert: RSI ≤", min_value=0.0, max_value=100.0, value=0.0, step=1.0)
+
+    d1, d2, d3 = st.columns(3)
+    with d1:
+        a_rules["cross_sma50_over_200"] = st.checkbox("Golden cross (50D > 200D)", value=False)
+    with d2:
+        a_rules["cross_sma50_under_200"] = st.checkbox("Death cross (50D < 200D)", value=False)
+    with d3:
+        a_rules["cross_break_even"] = st.number_input("Alert: Price ≥ Break-even ($)", min_value=0.0, value=0.0, step=0.01, format="%.2f")
+
+    if run_alert and a_symbol:
+        end = datetime.utcnow()
+        start = end - timedelta(days=365 * int(lookback_years))
+        px = load_prices(a_symbol, start, end)
+        if px.empty:
+            st.warning("No data for that symbol.")
+        else:
+            px = compute_indicators(px)
+            fired = check_alerts_for_symbol(px, a_rules)
+            if fired:
+                st.success("Alerts triggered:")
+                for n in fired:
+                    st.write("•", n)
+            else:
+                st.info("No alerts triggered on the latest data with the current rules.")
+
+    st.divider()
+
+    # --- Dividend / Interest Calendar
+    st.markdown("#### Dividend / Interest Calendar (history + rough next estimate)")
+    colX, colY = st.columns([2,1])
+    with colX:
+        i_symbol = st.text_input("Symbol for income calendar (e.g., JEPQ, SPY, TLT)", value="JEPQ").strip().upper()
+    with colY:
+        run_income = st.button("Build Calendar", use_container_width=True)
+
+    if run_income and i_symbol:
+        end = datetime.utcnow()
+        start = end - timedelta(days=365*3)  # last 3 years history
+        divs = fetch_dividends(i_symbol, start, end)
+        if divs.empty:
+            st.warning("No dividend history found (or symbol may not pay distributions).")
+        else:
+            next_guess = estimate_next_dividend_date(divs)
+            cal = pd.DataFrame({
+                "Ex-Date": divs.index,
+                "Amount / Share": divs.values
+            }).sort_values("Ex-Date", ascending=False)
+
+            st.write("**Recent ex-dividend dates:**")
+            st.dataframe(cal.head(24), use_container_width=True)
+
+            if next_guess is not None:
+                st.info(f"**Estimated next ex-div date:** {next_guess.date()}  (rough estimate based on recent intervals)")
+            else:
+                st.info("No estimate available for the next ex-div date.")
